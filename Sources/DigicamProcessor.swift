@@ -32,6 +32,7 @@ final class DigicamProcessor: Sendable {
         focalLength: FocalLengthPreset,
         resolution: SensorResolution,
         flashFired: Bool,
+        softLens: Bool,
         dateStampEnabled: Bool,
         captureDate: Date
     ) -> DigicamRenderResult? {
@@ -48,7 +49,6 @@ final class DigicamProcessor: Sendable {
         let summary = extractExifSummary(from: metadata)
         let isoValue = Double(summary.iso ?? 100)
 
-        // Честный кроп под фокусное расстояние прямо из сырого кадра до обработки
         if focalLength.zoomFactor > 1.01 {
             image = cropToFocalLength(image, zoomFactor: focalLength.zoomFactor)
         }
@@ -59,9 +59,10 @@ final class DigicamProcessor: Sendable {
                 profile: profile,
                 resolution: resolution,
                 flashFired: flashFired,
+                softLens: softLens,
                 iso: isoValue
             )
-        } else if resolution == .mp5 {
+        } else if resolution != .mp12 {
             image = downscale(image, targetLongEdge: resolution.longEdge)
         }
 
@@ -118,7 +119,6 @@ final class DigicamProcessor: Sendable {
         case .canon05:
             if rawFilter.isLensCorrectionSupported { rawFilter.isLensCorrectionEnabled = false }
             rawFilter.isGamutMappingEnabled = false
-            // Умеренный boost, чтобы пасмурное небо сохраняло фактуру и не улетало в белый пересвет
             rawFilter.boostAmount = 0.48
             rawFilter.boostShadowAmount = 0.56
             if rawFilter.isContrastSupported { rawFilter.contrastAmount = 0.10 }
@@ -156,6 +156,7 @@ final class DigicamProcessor: Sendable {
         profile: CameraProfile,
         resolution: SensorResolution,
         flashFired: Bool,
+        softLens: Bool,
         iso: Double
     ) -> CIImage {
         var image = input
@@ -185,7 +186,7 @@ final class DigicamProcessor: Sendable {
         }
         image = temp.outputImage ?? image
 
-        // 2. Органичная CCD-кривая: плотные тени, ровная середина, мягкий выход в света (без клипа облаков)
+        // 2. Органичная CCD-кривая без пересвета пасмурного неба
         let curve = CIFilter.toneCurve()
         curve.inputImage = image
         let flashShadowDrop: CGFloat = flashFired ? 0.015 : 0.0
@@ -207,7 +208,7 @@ final class DigicamProcessor: Sendable {
         }
         image = curve.outputImage ?? image
 
-        // 3. Цвет CCD-фильтров (менее «ядовитый» зелёный, сочные скинтоны и синий)
+        // 3. Цветопередача сенсора
         let controls = CIFilter.colorControls()
         controls.inputImage = image
         switch profile {
@@ -245,25 +246,46 @@ final class DigicamProcessor: Sendable {
         // 4. Лёгкая оптическая хроматическая аберрация
         image = applyChromaticAberration(to: image)
 
-        // 5. Разрешение 5 МП или 12 МП
-        if resolution == .mp5 {
+        // 5. Разрешение (2 MP / 5 MP / 12 MP)
+        if resolution != .mp12 {
             image = downscale(image, targetLongEdge: resolution.longEdge)
         }
 
-        // 6. Ореолы ТОЛЬКО вокруг горячих бликов и ламп (> 90% яркости — пасмурное небо не трогает)
+        // 6. Ореолы вокруг ярких источников и бликов
         let baseBloom: Float = (profile == .sony06) ? 0.28 : 0.20
-        let bloomIntensity = baseBloom + (flashFired ? 0.14 : 0.0)
-        let bloomRadius: Float = (resolution == .mp5) ? 13.0 : 20.0
+        let softBonus: Float = softLens ? 0.18 : 0.0
+        let bloomIntensity = baseBloom + (flashFired ? 0.14 : 0.0) + softBonus
+        let baseRadius: Float
+        switch resolution {
+        case .mp2: baseRadius = 9.0
+        case .mp5: baseRadius = 13.0
+        case .mp12: baseRadius = 20.0
+        }
+        let bloomRadius = baseRadius * (softLens ? 1.35 : 1.0)
         image = applyHighlightBloom(to: image, radius: bloomRadius, intensity: bloomIntensity)
 
-        // 7. Характерный цифровой шарпенинг эпохи 2005 года
+        // 7. Опциональная мягкая оптика: деликатная виньетка по краям
+        if softLens {
+            let vignette = CIFilter.vignette()
+            vignette.inputImage = image
+            vignette.intensity = 0.45
+            vignette.radius = 1.6
+            image = vignette.outputImage ?? image
+        }
+
+        // 8. Характерный цифровой шарпенинг
         let sharp = CIFilter.unsharpMask()
         sharp.inputImage = image
-        sharp.radius = (resolution == .mp5) ? 0.95 : 1.35
-        sharp.intensity = (profile == .sony06) ? 0.56 : 0.44
+        switch resolution {
+        case .mp2: sharp.radius = 0.8
+        case .mp5: sharp.radius = 0.95
+        case .mp12: sharp.radius = 1.35
+        }
+        let baseSharp: Float = (profile == .sony06) ? 0.56 : 0.44
+        sharp.intensity = softLens ? baseSharp * 0.78 : baseSharp
         image = sharp.outputImage ?? image
 
-        // 8. Живой шум матрицы по реальному ISO (днём чисто, в темноте фактурно)
+        // 9. Живой шум по реальному ISO
         image = applySensorNoise(to: image, iso: iso, profile: profile, resolution: resolution)
 
         return image
@@ -342,7 +364,6 @@ final class DigicamProcessor: Sendable {
     private func applyHighlightBloom(to input: CIImage, radius: Float, intensity: Float) -> CIImage {
         let extent = input.extent
 
-        // Порог > 0.90: светятся только настоящие блики и источники света
         let threshold = CIFilter.colorMatrix()
         threshold.inputImage = input
         threshold.rVector = CIVector(x: 9.0, y: 0, z: 0, w: 0)
@@ -386,7 +407,6 @@ final class DigicamProcessor: Sendable {
         let extent = input.extent
         guard let rawNoise = CIFilter.randomGenerator().outputImage else { return input }
 
-        // Днём (ISO <= 140) шум минимальный; в помещении/ночью плавно растёт
         let normalizedISO = min(max((iso - 120.0) / 1400.0, 0.0), 1.0)
         let baseAmp: CGFloat = (profile == .sony06) ? 0.032 : 0.024
         let amp = baseAmp + CGFloat(normalizedISO) * 0.24
@@ -394,7 +414,11 @@ final class DigicamProcessor: Sendable {
         let noisePatch = rawNoise.cropped(to: extent.insetBy(dx: -8, dy: -8))
         let blur = CIFilter.gaussianBlur()
         blur.inputImage = noisePatch
-        blur.radius = (resolution == .mp5) ? 0.55 : 0.85
+        switch resolution {
+        case .mp2: blur.radius = 0.45
+        case .mp5: blur.radius = 0.55
+        case .mp12: blur.radius = 0.85
+        }
         guard let softNoise = blur.outputImage?.cropped(to: extent) else { return input }
 
         let centerNoise = CIFilter.colorMatrix()
@@ -415,7 +439,7 @@ final class DigicamProcessor: Sendable {
     private func applyDateStamp(to input: CIImage, date: Date) -> CIImage {
         let extent = input.extent
         let shortSide = min(extent.width, extent.height)
-        let fontSize = max(24.0, shortSide * 0.028)
+        let fontSize = max(20.0, shortSide * 0.028)
 
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
