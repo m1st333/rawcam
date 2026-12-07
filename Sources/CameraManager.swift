@@ -1,6 +1,4 @@
 import AVFoundation
-import CoreImage
-import ImageIO
 import Photos
 import SwiftUI
 import UIKit
@@ -8,6 +6,16 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class CameraManager: NSObject, ObservableObject {
+    @Published var selectedProfile: CameraProfile {
+        didSet { UserDefaults.standard.set(selectedProfile.rawValue, forKey: "selectedProfile") }
+    }
+    @Published var selectedResolution: SensorResolution {
+        didSet { UserDefaults.standard.set(selectedResolution.rawValue, forKey: "selectedResolution") }
+    }
+    @Published var isDateStampEnabled: Bool {
+        didSet { UserDefaults.standard.set(isDateStampEnabled, forKey: "isDateStampEnabled") }
+    }
+
     @Published var isFlashOn: Bool = false
     @Published var isCapturing: Bool = false
     @Published var isSessionRunning: Bool = false
@@ -22,11 +30,7 @@ final class CameraManager: NSObject, ObservableObject {
     private nonisolated let sessionQueue = DispatchQueue(label: "com.rawcam.session", qos: .userInitiated)
     private nonisolated let processingQueue = DispatchQueue(label: "com.rawcam.process", qos: .userInitiated)
     private nonisolated let photoOutput = AVCapturePhotoOutput()
-    private nonisolated let ciContext = CIContext(options: [
-        .cacheIntermediates: false,
-        .useSoftwareRenderer: false
-    ])
-    private nonisolated let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+    private nonisolated let processor = DigicamProcessor()
 
     // Хранится и обновляется только на sessionQueue
     private nonisolated(unsafe) var activeDelegates: [Int64: RawCaptureDelegate] = [:]
@@ -38,6 +42,19 @@ final class CameraManager: NSObject, ObservableObject {
     private weak var previewLayer: AVCaptureVideoPreviewLayer?
     private var isConfigured = false
     private var focusHideTask: Task<Void, Never>?
+
+    override init() {
+        let savedProfile = UserDefaults.standard.string(forKey: "selectedProfile")
+            .flatMap(CameraProfile.init(rawValue:)) ?? .canon05
+        let savedRes = UserDefaults.standard.string(forKey: "selectedResolution")
+            .flatMap(SensorResolution.init(rawValue:)) ?? .mp5
+        let savedDate = UserDefaults.standard.bool(forKey: "isDateStampEnabled")
+
+        self.selectedProfile = savedProfile
+        self.selectedResolution = savedRes
+        self.isDateStampEnabled = savedDate
+        super.init()
+    }
 
     func setup(previewLayer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = previewLayer
@@ -110,9 +127,8 @@ final class CameraManager: NSObject, ObservableObject {
                 self.attachRotationCoordinator(to: previewLayer)
             }
 
-            // Лёгкий прогрев GPU-контекста для быстрого первого кадра
             self.processingQueue.async {
-                _ = self.ciContext.workingColorSpace
+                self.processor.warmUp()
             }
         }
     }
@@ -220,6 +236,10 @@ final class CameraManager: NSObject, ObservableObject {
     func capturePhoto() {
         guard isSessionRunning else { return }
         let flashOn = isFlashOn
+        let profile = selectedProfile
+        let resolution = selectedResolution
+        let dateStamp = isDateStampEnabled
+        let captureDate = Date()
         isCapturing = true
 
         let haptic = UIImpactFeedbackGenerator(style: .medium)
@@ -246,7 +266,7 @@ final class CameraManager: NSObject, ObservableObject {
             settings.photoQualityPrioritization = .speed
 
             let uniqueID = settings.uniqueID
-            let delegate = RawCaptureDelegate { [weak self] dngData, error in
+            let delegate = RawCaptureDelegate { [weak self] dngData, metadata, error in
                 guard let self else { return }
                 self.sessionQueue.async {
                     self.activeDelegates.removeValue(forKey: uniqueID)
@@ -261,7 +281,34 @@ final class CameraManager: NSObject, ObservableObject {
                     return
                 }
                 guard let dngData else { return }
-                self.processAndSave(dngData: dngData)
+
+                self.processingQueue.async {
+                    guard let result = self.processor.process(
+                        dngData: dngData,
+                        metadata: metadata,
+                        profile: profile,
+                        resolution: resolution,
+                        flashFired: flashOn,
+                        dateStampEnabled: dateStamp,
+                        captureDate: captureDate
+                    ) else {
+                        DispatchQueue.main.async {
+                            self.showStatus("Не удалось проявить RAW")
+                        }
+                        return
+                    }
+
+                    DispatchQueue.main.async {
+                        if let preview = result.previewImage {
+                            self.lastImage = preview
+                        }
+                        if let thumb = result.thumbnail {
+                            self.lastThumbnail = thumb
+                        }
+                    }
+
+                    self.saveToPhotos(data: result.data, isHEIC: result.isHEIC)
+                }
             }
 
             self.activeDelegates[uniqueID] = delegate
@@ -269,77 +316,25 @@ final class CameraManager: NSObject, ObservableObject {
         }
     }
 
-    private nonisolated func processAndSave(dngData: Data) {
-        processingQueue.async { [weak self] in
-            guard let self else { return }
-            guard let rawFilter = CIRAWFilter(imageData: dngData, identifierHint: UTType.dng.identifier) else {
+    private nonisolated func saveToPhotos(data: Data, isHEIC: Bool) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
+            guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
-                    self.showStatus("Не удалось открыть RAW")
+                    self?.showStatus("Разреши доступ к Фото в Настройках")
                 }
                 return
             }
-
-            // Минимальная обработка сырого сенсора: убираем локальный HDR, шумодав и шарпенинг
-            if rawFilter.isLocalToneMapSupported { rawFilter.localToneMapAmount = 0.0 }
-            if rawFilter.isLuminanceNoiseReductionSupported { rawFilter.luminanceNoiseReductionAmount = 0.0 }
-            if rawFilter.isColorNoiseReductionSupported { rawFilter.colorNoiseReductionAmount = 0.0 }
-            if rawFilter.isSharpnessSupported { rawFilter.sharpnessAmount = 0.0 }
-            if rawFilter.isContrastSupported { rawFilter.contrastAmount = 0.0 }
-            if rawFilter.isDetailSupported { rawFilter.detailAmount = 0.0 }
-            if rawFilter.isMoireReductionSupported { rawFilter.moireReductionAmount = 0.0 }
-            rawFilter.extendedDynamicRangeAmount = 0.0
-
-            guard let outputImage = rawFilter.outputImage else { return }
-
-            let options: [CIImageRepresentationOption: Any] = [
-                CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.92
-            ]
-
-            let heicData = self.ciContext.heifRepresentation(
-                of: outputImage,
-                format: .RGBA8,
-                colorSpace: self.displayP3,
-                options: options
-            )
-
-            guard let finalData = heicData ?? self.ciContext.jpegRepresentation(
-                of: outputImage,
-                colorSpace: self.displayP3,
-                options: options
-            ) else { return }
-
-            let isHEIC = (heicData != nil)
-            let previewImage = UIImage(data: finalData)
-            let thumb = previewImage?.preparingThumbnail(of: CGSize(width: 240, height: 240))
-
-            DispatchQueue.main.async {
-                if let previewImage {
-                    self.lastImage = previewImage
-                }
-                if let thumb {
-                    self.lastThumbnail = thumb
-                }
-            }
-
-            PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
-                guard status == .authorized || status == .limited else {
+            PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                let resourceOptions = PHAssetResourceCreationOptions()
+                resourceOptions.uniformTypeIdentifier = isHEIC
+                    ? UTType.heic.identifier
+                    : UTType.jpeg.identifier
+                request.addResource(with: .photo, data: data, options: resourceOptions)
+            } completionHandler: { success, error in
+                if !success, let error {
                     DispatchQueue.main.async {
-                        self?.showStatus("Разреши доступ к Фото в Настройках")
-                    }
-                    return
-                }
-                PHPhotoLibrary.shared().performChanges {
-                    let request = PHAssetCreationRequest.forAsset()
-                    let resourceOptions = PHAssetResourceCreationOptions()
-                    resourceOptions.uniformTypeIdentifier = isHEIC
-                        ? UTType.heic.identifier
-                        : UTType.jpeg.identifier
-                    request.addResource(with: .photo, data: finalData, options: resourceOptions)
-                } completionHandler: { success, error in
-                    if !success, let error {
-                        DispatchQueue.main.async {
-                            self?.showStatus(error.localizedDescription)
-                        }
+                        self?.showStatus(error.localizedDescription)
                     }
                 }
             }
@@ -358,9 +353,9 @@ final class CameraManager: NSObject, ObservableObject {
 }
 
 private final class RawCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
-    private let completion: (Data?, Error?) -> Void
+    private let completion: (Data?, [String: Any], Error?) -> Void
 
-    init(completion: @escaping (Data?, Error?) -> Void) {
+    init(completion: @escaping (Data?, [String: Any], Error?) -> Void) {
         self.completion = completion
     }
 
@@ -370,9 +365,9 @@ private final class RawCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate 
         error: Error?
     ) {
         if let error {
-            completion(nil, error)
+            completion(nil, [:], error)
         } else {
-            completion(photo.fileDataRepresentation(), nil)
+            completion(photo.fileDataRepresentation(), photo.metadata, nil)
         }
     }
 }
