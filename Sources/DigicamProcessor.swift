@@ -10,6 +10,8 @@ struct DigicamRenderResult {
     let isHEIC: Bool
     let previewImage: UIImage?
     let thumbnail: UIImage?
+    let iso: Int?
+    let shutterText: String?
 }
 
 final class DigicamProcessor: Sendable {
@@ -27,6 +29,7 @@ final class DigicamProcessor: Sendable {
         dngData: Data,
         metadata: [String: Any],
         profile: CameraProfile,
+        focalLength: FocalLengthPreset,
         resolution: SensorResolution,
         flashFired: Bool,
         dateStampEnabled: Bool,
@@ -42,7 +45,13 @@ final class DigicamProcessor: Sendable {
             return nil
         }
 
-        let iso = extractISO(from: metadata)
+        let summary = extractExifSummary(from: metadata)
+        let isoValue = Double(summary.iso ?? 100)
+
+        // Честный кроп под фокусное расстояние прямо из сырого кадра до обработки
+        if focalLength.zoomFactor > 1.01 {
+            image = cropToFocalLength(image, zoomFactor: focalLength.zoomFactor)
+        }
 
         if profile != .raw {
             image = applyDigicamPhysics(
@@ -50,7 +59,7 @@ final class DigicamProcessor: Sendable {
                 profile: profile,
                 resolution: resolution,
                 flashFired: flashFired,
-                iso: iso
+                iso: isoValue
             )
         } else if resolution == .mp5 {
             image = downscale(image, targetLongEdge: resolution.longEdge)
@@ -65,12 +74,13 @@ final class DigicamProcessor: Sendable {
             return nil
         }
 
-        let quality = profile == .raw ? 0.94 : 0.90
+        let quality = (profile == .raw) ? 0.94 : 0.91
         guard let encoded = encodeHEICOrJPEG(
             image: image,
             extent: extent,
             metadata: metadata,
             profile: profile,
+            focalLength: focalLength,
             quality: quality
         ) else {
             return nil
@@ -82,7 +92,9 @@ final class DigicamProcessor: Sendable {
             data: encoded.data,
             isHEIC: encoded.isHEIC,
             previewImage: preview,
-            thumbnail: thumb
+            thumbnail: thumb,
+            iso: summary.iso,
+            shutterText: summary.shutterText
         )
     }
 
@@ -91,7 +103,6 @@ final class DigicamProcessor: Sendable {
         profile: CameraProfile,
         flashFired: Bool
     ) {
-        // Отключаем Apple HDR local tone mapping, шумодав и AI-дорисовку
         if rawFilter.isLocalToneMapSupported { rawFilter.localToneMapAmount = 0.0 }
         if rawFilter.isLuminanceNoiseReductionSupported { rawFilter.luminanceNoiseReductionAmount = 0.0 }
         if rawFilter.isColorNoiseReductionSupported { rawFilter.colorNoiseReductionAmount = 0.0 }
@@ -107,25 +118,37 @@ final class DigicamProcessor: Sendable {
         case .canon05:
             if rawFilter.isLensCorrectionSupported { rawFilter.isLensCorrectionEnabled = false }
             rawFilter.isGamutMappingEnabled = false
-            rawFilter.boostAmount = 0.72
-            rawFilter.boostShadowAmount = 0.78
-            if rawFilter.isContrastSupported { rawFilter.contrastAmount = 0.25 }
+            // Умеренный boost, чтобы пасмурное небо сохраняло фактуру и не улетало в белый пересвет
+            rawFilter.boostAmount = 0.48
+            rawFilter.boostShadowAmount = 0.56
+            if rawFilter.isContrastSupported { rawFilter.contrastAmount = 0.10 }
             if rawFilter.isDetailSupported { rawFilter.detailAmount = 0.0 }
-            if flashFired {
-                rawFilter.exposure = 0.14
-            }
+            rawFilter.exposure = flashFired ? 0.04 : -0.06
 
         case .sony06:
             if rawFilter.isLensCorrectionSupported { rawFilter.isLensCorrectionEnabled = false }
             rawFilter.isGamutMappingEnabled = false
-            rawFilter.boostAmount = 0.82
-            rawFilter.boostShadowAmount = 0.68
-            if rawFilter.isContrastSupported { rawFilter.contrastAmount = 0.35 }
+            rawFilter.boostAmount = 0.52
+            rawFilter.boostShadowAmount = 0.48
+            if rawFilter.isContrastSupported { rawFilter.contrastAmount = 0.14 }
             if rawFilter.isDetailSupported { rawFilter.detailAmount = 0.0 }
-            if flashFired {
-                rawFilter.exposure = 0.20
-            }
+            rawFilter.exposure = flashFired ? 0.06 : -0.08
         }
+    }
+
+    private func cropToFocalLength(_ image: CIImage, zoomFactor: CGFloat) -> CIImage {
+        let extent = image.extent
+        let cropW = extent.width / zoomFactor
+        let cropH = extent.height / zoomFactor
+        let rect = CGRect(
+            x: extent.midX - cropW / 2.0,
+            y: extent.midY - cropH / 2.0,
+            width: cropW,
+            height: cropH
+        )
+        return image
+            .cropped(to: rect)
+            .transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
     }
 
     private func applyDigicamPhysics(
@@ -137,65 +160,65 @@ final class DigicamProcessor: Sendable {
     ) -> CIImage {
         var image = input
 
-        // 1. Баланс белого и ксеноновая вспышка
+        // 1. Характер белого и ксеноновой вспышки
         let temp = CIFilter.temperatureAndTint()
         temp.inputImage = image
         switch profile {
         case .canon05:
             if flashFired {
-                temp.neutral = CIVector(x: 6400, y: 0)
-                temp.targetNeutral = CIVector(x: 6450, y: 2)
+                temp.neutral = CIVector(x: 6350, y: 0)
+                temp.targetNeutral = CIVector(x: 6200, y: 2)
             } else {
                 temp.neutral = CIVector(x: 6500, y: 0)
-                temp.targetNeutral = CIVector(x: 6000, y: 3)
+                temp.targetNeutral = CIVector(x: 6150, y: 2)
             }
         case .sony06:
             if flashFired {
-                temp.neutral = CIVector(x: 5800, y: 0)
-                temp.targetNeutral = CIVector(x: 6900, y: -7)
+                temp.neutral = CIVector(x: 5850, y: 0)
+                temp.targetNeutral = CIVector(x: 6850, y: -6)
             } else {
-                temp.neutral = CIVector(x: 6200, y: 0)
-                temp.targetNeutral = CIVector(x: 6750, y: -4)
+                temp.neutral = CIVector(x: 6300, y: 0)
+                temp.targetNeutral = CIVector(x: 6650, y: -3)
             }
         case .raw:
             break
         }
         image = temp.outputImage ?? image
 
-        // 2. Жёсткая CCD-кривая (убираем HDR, тени глубже, света клипуются)
+        // 2. Органичная CCD-кривая: плотные тени, ровная середина, мягкий выход в света (без клипа облаков)
         let curve = CIFilter.toneCurve()
         curve.inputImage = image
-        let shadowDrop: CGFloat = flashFired ? 0.02 : 0.0
+        let flashShadowDrop: CGFloat = flashFired ? 0.015 : 0.0
         switch profile {
         case .canon05:
-            curve.point0 = CGPoint(x: 0.0, y: 0.0)
-            curve.point1 = CGPoint(x: 0.18, y: max(0.08, 0.14 - shadowDrop))
-            curve.point2 = CGPoint(x: 0.50, y: 0.53)
-            curve.point3 = CGPoint(x: 0.82, y: 0.94)
-            curve.point4 = CGPoint(x: 1.0, y: 1.0)
+            curve.point0 = CGPoint(x: 0.0, y: 0.008)
+            curve.point1 = CGPoint(x: 0.18, y: max(0.10, 0.155 - flashShadowDrop))
+            curve.point2 = CGPoint(x: 0.50, y: 0.505)
+            curve.point3 = CGPoint(x: 0.80, y: 0.825)
+            curve.point4 = CGPoint(x: 1.0, y: 0.995)
         case .sony06:
-            curve.point0 = CGPoint(x: 0.0, y: 0.0)
-            curve.point1 = CGPoint(x: 0.16, y: max(0.06, 0.11 - shadowDrop))
-            curve.point2 = CGPoint(x: 0.48, y: 0.50)
-            curve.point3 = CGPoint(x: 0.78, y: 0.93)
-            curve.point4 = CGPoint(x: 1.0, y: 1.0)
+            curve.point0 = CGPoint(x: 0.0, y: 0.004)
+            curve.point1 = CGPoint(x: 0.18, y: max(0.08, 0.142 - flashShadowDrop))
+            curve.point2 = CGPoint(x: 0.50, y: 0.495)
+            curve.point3 = CGPoint(x: 0.80, y: 0.820)
+            curve.point4 = CGPoint(x: 1.0, y: 1.00)
         case .raw:
             break
         }
         image = curve.outputImage ?? image
 
-        // 3. Цвет матрицы CCD
+        // 3. Цвет CCD-фильтров (менее «ядовитый» зелёный, сочные скинтоны и синий)
         let controls = CIFilter.colorControls()
         controls.inputImage = image
         switch profile {
         case .canon05:
-            controls.saturation = 1.09
-            controls.contrast = 1.04
+            controls.saturation = 1.06
+            controls.contrast = 1.02
             controls.brightness = 0.0
         case .sony06:
-            controls.saturation = 1.12
-            controls.contrast = 1.09
-            controls.brightness = -0.01
+            controls.saturation = 1.08
+            controls.contrast = 1.05
+            controls.brightness = -0.005
         case .raw:
             break
         }
@@ -205,13 +228,13 @@ final class DigicamProcessor: Sendable {
         matrix.inputImage = image
         switch profile {
         case .canon05:
-            matrix.rVector = CIVector(x: 1.03, y: 0.01, z: -0.02, w: 0)
-            matrix.gVector = CIVector(x: -0.01, y: 1.00, z: 0.01, w: 0)
-            matrix.bVector = CIVector(x: 0.00, y: 0.02, z: 0.96, w: 0)
+            matrix.rVector = CIVector(x: 1.025, y: 0.012, z: -0.018, w: 0)
+            matrix.gVector = CIVector(x: -0.008, y: 0.985, z: 0.012, w: 0)
+            matrix.bVector = CIVector(x: 0.0, y: 0.015, z: 0.965, w: 0)
         case .sony06:
-            matrix.rVector = CIVector(x: 0.99, y: -0.01, z: 0.00, w: 0)
-            matrix.gVector = CIVector(x: 0.00, y: 1.01, z: 0.02, w: 0)
-            matrix.bVector = CIVector(x: -0.01, y: 0.02, z: 1.05, w: 0)
+            matrix.rVector = CIVector(x: 0.995, y: -0.010, z: 0.0, w: 0)
+            matrix.gVector = CIVector(x: 0.0, y: 0.995, z: 0.018, w: 0)
+            matrix.bVector = CIVector(x: -0.008, y: 0.018, z: 1.035, w: 0)
         case .raw:
             break
         }
@@ -219,28 +242,28 @@ final class DigicamProcessor: Sendable {
         matrix.biasVector = CIVector(x: 0, y: 0, z: 0, w: 0)
         image = matrix.outputImage ?? image
 
-        // 4. Лёгкая оптическая хроматическая аберрация по углам
+        // 4. Лёгкая оптическая хроматическая аберрация
         image = applyChromaticAberration(to: image)
 
-        // 5. Разрешение старой матрицы (5 МП или 12 МП)
+        // 5. Разрешение 5 МП или 12 МП
         if resolution == .mp5 {
             image = downscale(image, targetLongEdge: resolution.longEdge)
         }
 
-        // 6. Ореолы только вокруг ярких бликов и фонарей (Highlight Bloom)
-        let baseBloom: Float = (profile == .sony06) ? 0.34 : 0.24
+        // 6. Ореолы ТОЛЬКО вокруг горячих бликов и ламп (> 90% яркости — пасмурное небо не трогает)
+        let baseBloom: Float = (profile == .sony06) ? 0.28 : 0.20
         let bloomIntensity = baseBloom + (flashFired ? 0.14 : 0.0)
-        let bloomRadius: Float = (resolution == .mp5) ? 14.0 : 22.0
+        let bloomRadius: Float = (resolution == .mp5) ? 13.0 : 20.0
         image = applyHighlightBloom(to: image, radius: bloomRadius, intensity: bloomIntensity)
 
-        // 7. Хрустящий контурный шарпенинг эпохи 2005 года
+        // 7. Характерный цифровой шарпенинг эпохи 2005 года
         let sharp = CIFilter.unsharpMask()
         sharp.inputImage = image
-        sharp.radius = (resolution == .mp5) ? 1.05 : 1.5
-        sharp.intensity = (profile == .sony06) ? 0.72 : 0.54
+        sharp.radius = (resolution == .mp5) ? 0.95 : 1.35
+        sharp.intensity = (profile == .sony06) ? 0.56 : 0.44
         image = sharp.outputImage ?? image
 
-        // 8. Живой шум CCD по реальному ISO кадра
+        // 8. Живой шум матрицы по реальному ISO (днём чисто, в темноте фактурно)
         image = applySensorNoise(to: image, iso: iso, profile: profile, resolution: resolution)
 
         return image
@@ -283,7 +306,7 @@ final class DigicamProcessor: Sendable {
         rMat.aVector = CIVector(x: 0, y: 0, z: 0, w: 1)
         let red = (rMat.outputImage ?? clamped)
             .clampedToExtent()
-            .transformed(by: scaleAroundCenter(1.0018))
+            .transformed(by: scaleAroundCenter(1.0014))
             .cropped(to: extent)
 
         let gMat = CIFilter.colorMatrix()
@@ -302,7 +325,7 @@ final class DigicamProcessor: Sendable {
         bMat.aVector = CIVector(x: 0, y: 0, z: 0, w: 1)
         let blue = (bMat.outputImage ?? clamped)
             .clampedToExtent()
-            .transformed(by: scaleAroundCenter(0.9982))
+            .transformed(by: scaleAroundCenter(0.9986))
             .cropped(to: extent)
 
         let rgMax = CIFilter.maximumCompositing()
@@ -319,14 +342,14 @@ final class DigicamProcessor: Sendable {
     private func applyHighlightBloom(to input: CIImage, radius: Float, intensity: Float) -> CIImage {
         let extent = input.extent
 
-        // Выделяем только самые яркие участки (> ~74% яркости)
+        // Порог > 0.90: светятся только настоящие блики и источники света
         let threshold = CIFilter.colorMatrix()
         threshold.inputImage = input
-        threshold.rVector = CIVector(x: 3.8, y: 0, z: 0, w: 0)
-        threshold.gVector = CIVector(x: 0, y: 3.8, z: 0, w: 0)
-        threshold.bVector = CIVector(x: 0, y: 0, z: 3.8, w: 0)
+        threshold.rVector = CIVector(x: 9.0, y: 0, z: 0, w: 0)
+        threshold.gVector = CIVector(x: 0, y: 9.0, z: 0, w: 0)
+        threshold.bVector = CIVector(x: 0, y: 0, z: 9.0, w: 0)
         threshold.aVector = CIVector(x: 0, y: 0, z: 0, w: 1)
-        threshold.biasVector = CIVector(x: -2.8, y: -2.8, z: -2.8, w: 0)
+        threshold.biasVector = CIVector(x: -8.1, y: -8.1, z: -8.1, w: 0)
 
         let clamp = CIFilter.colorClamp()
         clamp.inputImage = threshold.outputImage
@@ -363,15 +386,15 @@ final class DigicamProcessor: Sendable {
         let extent = input.extent
         guard let rawNoise = CIFilter.randomGenerator().outputImage else { return input }
 
-        // Масштабируем амплитуду шума пропорционально реальному ISO сенсора
-        let normalizedISO = min(max((iso - 60.0) / 1400.0, 0.0), 1.0)
-        let baseAmp: CGFloat = (profile == .sony06) ? 0.14 : 0.11
-        let amp = baseAmp + CGFloat(normalizedISO) * 0.28
+        // Днём (ISO <= 140) шум минимальный; в помещении/ночью плавно растёт
+        let normalizedISO = min(max((iso - 120.0) / 1400.0, 0.0), 1.0)
+        let baseAmp: CGFloat = (profile == .sony06) ? 0.032 : 0.024
+        let amp = baseAmp + CGFloat(normalizedISO) * 0.24
 
         let noisePatch = rawNoise.cropped(to: extent.insetBy(dx: -8, dy: -8))
         let blur = CIFilter.gaussianBlur()
         blur.inputImage = noisePatch
-        blur.radius = (resolution == .mp5) ? 0.6 : 0.9
+        blur.radius = (resolution == .mp5) ? 0.55 : 0.85
         guard let softNoise = blur.outputImage?.cropped(to: extent) else { return input }
 
         let centerNoise = CIFilter.colorMatrix()
@@ -402,7 +425,7 @@ final class DigicamProcessor: Sendable {
         let font = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
         let shadow = NSShadow()
         shadow.shadowColor = UIColor(red: 1.0, green: 0.22, blue: 0.0, alpha: 0.90)
-        shadow.shadowBlurRadius = fontSize * 0.25
+        shadow.shadowBlurRadius = fontSize * 0.24
         shadow.shadowOffset = .zero
 
         let attrs: [NSAttributedString.Key: Any] = [
@@ -434,13 +457,21 @@ final class DigicamProcessor: Sendable {
         return positionedStamp.composited(over: input).cropped(to: extent)
     }
 
-    private func extractISO(from metadata: [String: Any]) -> Double {
-        if let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any],
-           let ratings = exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber],
-           let first = ratings.first {
-            return first.doubleValue
+    private func extractExifSummary(from metadata: [String: Any]) -> (iso: Int?, shutterText: String?) {
+        guard let exif = metadata[kCGImagePropertyExifDictionary as String] as? [String: Any] else {
+            return (nil, nil)
         }
-        return 100.0
+        let iso = (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.intValue
+
+        var shutterText: String?
+        if let exp = (exif[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue, exp > 0 {
+            if exp < 0.5 {
+                shutterText = "1/\(max(1, Int(round(1.0 / exp))))s"
+            } else {
+                shutterText = String(format: "%.1fs", exp)
+            }
+        }
+        return (iso, shutterText)
     }
 
     private func encodeHEICOrJPEG(
@@ -448,6 +479,7 @@ final class DigicamProcessor: Sendable {
         extent: CGRect,
         metadata: [String: Any],
         profile: CameraProfile,
+        focalLength: FocalLengthPreset,
         quality: Double
     ) -> (data: Data, isHEIC: Bool)? {
         guard let cgImage = ciContext.createCGImage(image, from: extent, format: .RGBA8, colorSpace: displayP3) else {
@@ -467,11 +499,11 @@ final class DigicamProcessor: Sendable {
             props[kCGImagePropertyTIFFDictionary as String] = tiff
         }
 
-        if var exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any] {
-            exif[kCGImagePropertyExifPixelXDimension as String] = Int(extent.width)
-            exif[kCGImagePropertyExifPixelYDimension as String] = Int(extent.height)
-            props[kCGImagePropertyExifDictionary as String] = exif
-        }
+        var exif = (props[kCGImagePropertyExifDictionary as String] as? [String: Any]) ?? [:]
+        exif[kCGImagePropertyExifPixelXDimension as String] = Int(extent.width)
+        exif[kCGImagePropertyExifPixelYDimension as String] = Int(extent.height)
+        exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] = focalLength.rawValue
+        props[kCGImagePropertyExifDictionary as String] = exif
 
         let heicData = NSMutableData()
         if let dest = CGImageDestinationCreateWithData(heicData, UTType.heic.identifier as CFString, 1, nil) {
