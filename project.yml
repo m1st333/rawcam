@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.1"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.2"
+    CURRENT_PROJECT_VERSION: "3"
 targets:
   RawCam:
     type: application
@@ -25,7 +25,8 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         NSCameraUsageDescription: "Доступ к камере нужен для съёмки в сыром RAW."
-        NSPhotoLibraryAddUsageDescription: "Доступ к Фото нужен для сохранения готовых снимков HEIC."
+        NSPhotoLibraryUsageDescription: "Доступ к Фото нужен для просмотра и удаления снимков в галерее RawCam."
+        NSPhotoLibraryAddUsageDescription: "Доступ к Фото нужен для сохранения готовых снимков HEIC и DNG."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.rawcam.app
