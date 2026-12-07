@@ -37,7 +37,9 @@ struct ContentView: View {
 
     private var cameraView: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 12)
+            topControls
+                .padding(.top, 8)
+                .padding(.bottom, 12)
 
             ZStack {
                 CameraPreviewView(session: camera.session) { layer in
@@ -67,11 +69,17 @@ struct ContentView: View {
                 )
             }
             .overlay(alignment: .top) {
-                topOverlay
-                    .padding(.top, 14)
+                if let msg = camera.statusMessage {
+                    Text(msg)
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .glassEffect(.regular.tint(.red), in: .capsule)
+                        .padding(.top, 14)
+                }
             }
 
-            Spacer(minLength: 16)
+            Spacer(minLength: 14)
 
             bottomControls
                 .padding(.bottom, 22)
@@ -79,36 +87,85 @@ struct ContentView: View {
         .padding(.horizontal, 10)
     }
 
-    private var topOverlay: some View {
-        GlassEffectContainer(spacing: 12) {
-            VStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(camera.isSessionRunning ? Color.green : Color.orange)
-                        .frame(width: 6, height: 6)
-                    Text("RAW → HEIC")
-                        .font(.caption2.weight(.semibold))
-                        .tracking(0.6)
+    private var topControls: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 8) {
+                // Переключатель профиля сенсора
+                HStack(spacing: 4) {
+                    ForEach(CameraProfile.allCases) { profile in
+                        let isSelected = camera.selectedProfile == profile
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.snappy(duration: 0.22)) {
+                                camera.selectedProfile = profile
+                            }
+                        } label: {
+                            Text(profile.shortName)
+                                .font(.caption2.weight(.bold))
+                                .tracking(0.5)
+                                .foregroundStyle(isSelected ? .white : .white.opacity(0.62))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 8)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(
+                            isSelected
+                                ? .regular.tint(profile.tintColor).interactive()
+                                : .clear.interactive(),
+                            in: .capsule
+                        )
+                    }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .padding(3)
                 .glassEffect(.regular, in: .capsule)
 
-                if let msg = camera.statusMessage {
-                    Text(msg)
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .glassEffect(.regular.tint(.red), in: .capsule)
+                Spacer(minLength: 4)
+
+                // Разрешение: 5M или 12M
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.snappy(duration: 0.2)) {
+                        camera.selectedResolution = (camera.selectedResolution == .mp5) ? .mp12 : .mp5
+                    }
+                } label: {
+                    Text(camera.selectedResolution.rawValue)
+                        .font(.caption2.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .frame(minWidth: 38, minHeight: 34)
+                        .padding(.horizontal, 6)
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .capsule)
+
+                // Оранжевый штамп даты
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.snappy(duration: 0.2)) {
+                        camera.isDateStampEnabled.toggle()
+                    }
+                } label: {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(camera.isDateStampEnabled ? .black : .white.opacity(0.85))
+                        .frame(width: 36, height: 36)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(
+                    .regular.tint(camera.isDateStampEnabled ? .orange : nil).interactive(),
+                    in: .circle
+                )
             }
         }
+        .padding(.horizontal, 4)
     }
 
     private var bottomControls: some View {
         GlassEffectContainer(spacing: 28) {
             HStack(spacing: 32) {
-                // Миниатюра последнего фото
                 Button {
                     if camera.lastImage != nil {
                         showingPreview = true
@@ -134,7 +191,6 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: .circle)
 
-                // Главная кнопка спуска
                 Button {
                     triggerShutter()
                 } label: {
@@ -151,10 +207,8 @@ struct ContentView: View {
                 .glassEffect(.regular.interactive(), in: .circle)
                 .animation(.snappy(duration: 0.16), value: camera.isCapturing)
 
-                // Вспышка в лоб
                 Button {
-                    let haptic = UIImpactFeedbackGenerator(style: .light)
-                    haptic.impactOccurred()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.snappy(duration: 0.2)) {
                         camera.isFlashOn.toggle()
                     }
@@ -231,16 +285,34 @@ private struct PhotoSheetView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 40, height: 40)
-                    .contentShape(Circle())
+            GlassEffectContainer(spacing: 12) {
+                HStack(spacing: 12) {
+                    if let image {
+                        ShareLink(
+                            item: Image(uiImage: image),
+                            preview: SharePreview("RawCam", image: Image(uiImage: image))
+                        ) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 16, weight: .semibold))
+                                .frame(width: 40, height: 40)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                    }
+
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 40, height: 40)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .circle)
+                }
             }
-            .buttonStyle(.plain)
-            .glassEffect(.regular.interactive(), in: .circle)
             .padding()
         }
     }
