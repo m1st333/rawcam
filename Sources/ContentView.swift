@@ -6,7 +6,8 @@ struct ContentView: View {
     @StateObject private var camera = CameraManager()
     @Environment(\.scenePhase) private var scenePhase
     @State private var shutterFlashOpacity: Double = 0
-    @State private var showingPreview: Bool = false
+    @State private var showingGallery: Bool = false
+    @State private var showExposureSlider: Bool = false
 
     var body: some View {
         ZStack {
@@ -30,30 +31,28 @@ struct ContentView: View {
                 triggerShutter()
             }
         }
-        .sheet(isPresented: $showingPreview) {
-            PhotoSheetView(image: camera.lastImage)
+        .fullScreenCover(isPresented: $showingGallery) {
+            GalleryView(camera: camera)
         }
     }
 
     private var cameraView: some View {
         VStack(spacing: 0) {
-            topControls
-                .padding(.top, 8)
-                .padding(.bottom, 12)
+            Spacer(minLength: 6)
 
-            ZStack {
-                CameraPreviewView(session: camera.session) { layer in
-                    camera.setup(previewLayer: layer)
-                }
-                .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-                .overlay {
+            // Чистый видоискатель 3:4 без лишних кнопок сверху
+            GeometryReader { geo in
+                ZStack {
+                    CameraPreviewView(session: camera.session) { layer in
+                        camera.setup(previewLayer: layer)
+                    }
+                    .scaleEffect(camera.selectedFocalLength.zoomFactor)
+                    .animation(.snappy(duration: 0.24), value: camera.selectedFocalLength)
+
                     Color.white
                         .opacity(shutterFlashOpacity)
-                        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                         .allowsHitTesting(false)
-                }
-                .overlay {
+
                     if let point = camera.focusPoint {
                         FocusReticle()
                             .position(point)
@@ -64,10 +63,16 @@ struct ContentView: View {
                 .gesture(
                     SpatialTapGesture()
                         .onEnded { value in
-                            camera.focus(at: value.location)
+                            camera.focus(
+                                atViewPoint: value.location,
+                                viewSize: geo.size,
+                                zoomFactor: camera.selectedFocalLength.zoomFactor
+                            )
                         }
                 )
             }
+            .aspectRatio(3.0 / 4.0, contentMode: .fit)
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
             .overlay(alignment: .top) {
                 if let msg = camera.statusMessage {
                     Text(msg)
@@ -81,132 +86,195 @@ struct ContentView: View {
 
             Spacer(minLength: 14)
 
-            bottomControls
-                .padding(.bottom, 22)
+            // Все элементы управления внизу под видоискателем
+            bottomDeck
+                .padding(.bottom, 14)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
     }
 
-    private var topControls: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 8) {
-                // Переключатель профиля сенсора
-                HStack(spacing: 4) {
-                    ForEach(CameraProfile.allCases) { profile in
-                        let isSelected = camera.selectedProfile == profile
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            withAnimation(.snappy(duration: 0.22)) {
-                                camera.selectedProfile = profile
+    private var bottomDeck: some View {
+        VStack(spacing: 14) {
+            // Строка 1: Фокусные расстояния (кроп) + EV + Настройки
+            GlassEffectContainer(spacing: 12) {
+                HStack(spacing: 10) {
+                    // Нативный диск фокусных расстояний в стиле iPhone
+                    HStack(spacing: 2) {
+                        ForEach(FocalLengthPreset.allCases) { preset in
+                            let isSelected = (camera.selectedFocalLength == preset)
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    camera.selectedFocalLength = preset
+                                }
+                            } label: {
+                                Text(isSelected ? preset.fullLabel : preset.shortLabel)
+                                    .font(.system(size: 13, weight: isSelected ? .bold : .medium, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(isSelected ? Color.yellow : Color.white.opacity(0.72))
+                                    .frame(minWidth: isSelected ? 52 : 34, minHeight: 32)
+                                    .background {
+                                        if isSelected {
+                                            Capsule()
+                                                .fill(.white.opacity(0.16))
+                                        }
+                                    }
+                                    .contentShape(Capsule())
                             }
-                        } label: {
-                            Text(profile.shortName)
-                                .font(.caption2.weight(.bold))
-                                .tracking(0.5)
-                                .foregroundStyle(isSelected ? .white : .white.opacity(0.62))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 8)
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(
-                            isSelected
-                                ? .regular.tint(profile.tintColor).interactive()
-                                : .clear.interactive(),
-                            in: .capsule
-                        )
-                    }
-                }
-                .padding(3)
-                .glassEffect(.regular, in: .capsule)
-
-                Spacer(minLength: 4)
-
-                // Разрешение: 5M или 12M
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.snappy(duration: 0.2)) {
-                        camera.selectedResolution = (camera.selectedResolution == .mp5) ? .mp12 : .mp5
-                    }
-                } label: {
-                    Text(camera.selectedResolution.rawValue)
-                        .font(.caption2.weight(.bold))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                        .frame(minWidth: 38, minHeight: 34)
-                        .padding(.horizontal, 6)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .capsule)
-
-                // Оранжевый штамп даты
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.snappy(duration: 0.2)) {
-                        camera.isDateStampEnabled.toggle()
-                    }
-                } label: {
-                    Image(systemName: "calendar")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(camera.isDateStampEnabled ? .black : .white.opacity(0.85))
-                        .frame(width: 36, height: 36)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(
-                    .regular.tint(camera.isDateStampEnabled ? .orange : nil).interactive(),
-                    in: .circle
-                )
-            }
-        }
-        .padding(.horizontal, 4)
-    }
-
-    private var bottomControls: some View {
-        GlassEffectContainer(spacing: 28) {
-            HStack(spacing: 32) {
-                Button {
-                    if camera.lastImage != nil {
-                        showingPreview = true
-                    }
-                } label: {
-                    Group {
-                        if let thumb = camera.lastThumbnail {
-                            Image(uiImage: thumb)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 50, height: 50)
-                                .clipShape(Circle())
-                        } else {
-                            Image(systemName: "photo")
-                                .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.75))
-                                .frame(width: 50, height: 50)
+                            .buttonStyle(.plain)
                         }
                     }
                     .padding(3)
-                    .contentShape(Circle())
+                    .glassEffect(.regular, in: .capsule)
+
+                    Spacer(minLength: 4)
+
+                    // Экспокоррекция EV
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        withAnimation(.snappy(duration: 0.22)) {
+                            showExposureSlider.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "plusminus")
+                                .font(.system(size: 12, weight: .semibold))
+                            if abs(camera.exposureBias) >= 0.05 {
+                                Text(String(format: "%+.1f", camera.exposureBias))
+                                    .font(.caption2.weight(.bold))
+                                    .monospacedDigit()
+                            }
+                        }
+                        .foregroundStyle(
+                            (showExposureSlider || abs(camera.exposureBias) >= 0.05)
+                                ? Color.yellow
+                                : Color.white
+                        )
+                        .frame(minWidth: 36, minHeight: 36)
+                        .padding(.horizontal, abs(camera.exposureBias) >= 0.05 ? 6 : 0)
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+
+                    // Нативное стеклянное меню настроек (5M/12M, HEIC+DNG, Дата)
+                    Menu {
+                        Section("Разрешение сенсора") {
+                            Picker("Разрешение", selection: $camera.selectedResolution) {
+                                Text("5 MP (мыльница)").tag(SensorResolution.mp5)
+                                Text("12 MP (полное)").tag(SensorResolution.mp12)
+                            }
+                        }
+
+                        Section("Формат и штамп") {
+                            Toggle("Сохранять также RAW (DNG)", isOn: $camera.saveDNG)
+                            Toggle("Дата в углу ('\(Calendar.current.component(.year, from: Date()) % 100))", isOn: $camera.isDateStampEnabled)
+                        }
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .circle)
+                }
+            }
+            .padding(.horizontal, 6)
+
+            // Строка 2: Нативный Apple Segmented Picker ИЛИ Слайдер EV
+            if showExposureSlider {
+                HStack(spacing: 12) {
+                    Text("EV")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.yellow)
+                        .frame(width: 24)
+
+                    Slider(value: $camera.exposureBias, in: -2.0...2.0, step: 0.2)
+                        .tint(.yellow)
+
+                    Button("Сброс") {
+                        withAnimation(.snappy) {
+                            camera.exposureBias = 0.0
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(abs(camera.exposureBias) < 0.05 ? Color.secondary : Color.white)
+                    .disabled(abs(camera.exposureBias) < 0.05)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .glassEffect(.regular, in: .capsule)
+                .padding(.horizontal, 6)
+                .transition(.opacity.combined(with: .scale(scale: 0.97)))
+            } else {
+                Picker("Профиль", selection: $camera.selectedProfile) {
+                    ForEach(CameraProfile.allCases) { profile in
+                        Text(profile.rawValue).tag(profile)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 6)
+                .onChange(of: camera.selectedProfile) { _, _ in
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.97)))
+            }
+
+            // Строка 3: Миниатюра галереи · Кнопка спуска · Вспышка
+            HStack {
+                Button {
+                    if !camera.galleryItems.isEmpty {
+                        showingGallery = true
+                    }
+                } label: {
+                    Group {
+                        if let thumb = camera.latestThumbnail {
+                            Image(uiImage: thumb)
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            Image(systemName: "photo")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.65))
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(Color.white.opacity(0.08))
+                        }
+                    }
+                    .frame(width: 50, height: 50)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(.white.opacity(0.22), lineWidth: 1)
+                    }
                 }
                 .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
 
+                Spacer()
+
+                // Кнопка спуска в стиле штатной камеры Apple
                 Button {
                     triggerShutter()
                 } label: {
                     ZStack {
                         Circle()
-                            .fill(.white.opacity(camera.isCapturing ? 0.65 : 0.95))
-                            .frame(width: 62, height: 62)
+                            .strokeBorder(.white, lineWidth: 3.5)
+                            .frame(width: 74, height: 74)
+
+                        Circle()
+                            .fill(.white.opacity(camera.isCapturing ? 0.6 : 1.0))
+                            .frame(width: 60, height: 60)
                             .scaleEffect(camera.isCapturing ? 0.88 : 1.0)
                     }
-                    .frame(width: 78, height: 78)
                     .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .animation(.snappy(duration: 0.16), value: camera.isCapturing)
+                .animation(.snappy(duration: 0.14), value: camera.isCapturing)
 
+                Spacer()
+
+                // Вспышка в лоб (нативная стеклянная кнопка)
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.snappy(duration: 0.2)) {
@@ -214,9 +282,9 @@ struct ContentView: View {
                     }
                 } label: {
                     Image(systemName: camera.isFlashOn ? "bolt.fill" : "bolt.slash.fill")
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(camera.isFlashOn ? .black : .white)
-                        .frame(width: 56, height: 56)
+                        .frame(width: 50, height: 50)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -225,6 +293,8 @@ struct ContentView: View {
                     in: .circle
                 )
             }
+            .padding(.horizontal, 18)
+            .padding(.top, 2)
         }
     }
 
@@ -247,8 +317,8 @@ struct ContentView: View {
 
     private func triggerShutter() {
         camera.capturePhoto()
-        shutterFlashOpacity = 0.35
-        withAnimation(.easeOut(duration: 0.14)) {
+        shutterFlashOpacity = 0.32
+        withAnimation(.easeOut(duration: 0.13)) {
             shutterFlashOpacity = 0
         }
     }
@@ -258,62 +328,14 @@ private struct FocusReticle: View {
     @State private var scale: CGFloat = 1.25
 
     var body: some View {
-        Circle()
-            .strokeBorder(.yellow.opacity(0.9), lineWidth: 1.5)
-            .frame(width: 64, height: 64)
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .strokeBorder(.yellow.opacity(0.92), lineWidth: 1.5)
+            .frame(width: 68, height: 68)
             .scaleEffect(scale)
             .onAppear {
                 withAnimation(.easeOut(duration: 0.2)) {
                     scale = 1.0
                 }
             }
-    }
-}
-
-private struct PhotoSheetView: View {
-    let image: UIImage?
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.black.ignoresSafeArea()
-
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-            GlassEffectContainer(spacing: 12) {
-                HStack(spacing: 12) {
-                    if let image {
-                        ShareLink(
-                            item: Image(uiImage: image),
-                            preview: SharePreview("RawCam", image: Image(uiImage: image))
-                        ) {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 16, weight: .semibold))
-                                .frame(width: 40, height: 40)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: .circle)
-                    }
-
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 16, weight: .semibold))
-                            .frame(width: 40, height: 40)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                }
-            }
-            .padding()
-        }
     }
 }
