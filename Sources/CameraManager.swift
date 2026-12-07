@@ -21,12 +21,19 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var saveDNG: Bool {
         didSet { UserDefaults.standard.set(saveDNG, forKey: "saveDNG") }
     }
+    @Published var softLens: Bool {
+        didSet { UserDefaults.standard.set(softLens, forKey: "softLens") }
+    }
+    @Published var showGrid: Bool {
+        didSet { UserDefaults.standard.set(showGrid, forKey: "showGrid") }
+    }
     @Published var exposureBias: Float = 0.0 {
         didSet { applyExposureBias(exposureBias) }
     }
 
     @Published var isFlashOn: Bool = false
     @Published var isCapturing: Bool = false
+    @Published var shutterPulse: Int = 0
     @Published var isSessionRunning: Bool = false
     @Published var permissionDenied: Bool = false
     @Published var galleryItems: [GalleryItem] = []
@@ -44,7 +51,6 @@ final class CameraManager: NSObject, ObservableObject {
     private nonisolated let photoOutput = AVCapturePhotoOutput()
     private nonisolated let processor = DigicamProcessor()
 
-    // Хранится и обновляется только на sessionQueue
     private nonisolated(unsafe) var activeDelegates: [Int64: RawCaptureDelegate] = [:]
 
     private var videoDevice: AVCaptureDevice?
@@ -67,6 +73,8 @@ final class CameraManager: NSObject, ObservableObject {
             .flatMap(SensorResolution.init(rawValue:)) ?? .mp5
         self.isDateStampEnabled = defaults.bool(forKey: "isDateStampEnabled")
         self.saveDNG = defaults.bool(forKey: "saveDNG")
+        self.softLens = defaults.bool(forKey: "softLens")
+        self.showGrid = defaults.bool(forKey: "showGrid")
         super.init()
     }
 
@@ -286,10 +294,9 @@ final class CameraManager: NSObject, ObservableObject {
         let resolution = selectedResolution
         let dateStamp = isDateStampEnabled
         let shouldSaveDNG = saveDNG
+        let useSoftLens = softLens
         let captureDate = Date()
         isCapturing = true
-
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -312,69 +319,77 @@ final class CameraManager: NSObject, ObservableObject {
             settings.photoQualityPrioritization = .speed
 
             let uniqueID = settings.uniqueID
-            let delegate = RawCaptureDelegate { [weak self] dngData, metadata, error in
-                guard let self else { return }
-                self.sessionQueue.async {
-                    self.activeDelegates.removeValue(forKey: uniqueID)
-                }
-                DispatchQueue.main.async {
-                    self.isCapturing = false
-                }
-                if let error {
-                    DispatchQueue.main.async {
-                        self.showStatus(error.localizedDescription)
+            let delegate = RawCaptureDelegate(
+                onCapture: { [weak self] in
+                    guard let self else { return }
+                    self.shutterPulse &+= 1
+                    UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+                },
+                completion: { [weak self] dngData, metadata, error in
+                    guard let self else { return }
+                    self.sessionQueue.async {
+                        self.activeDelegates.removeValue(forKey: uniqueID)
                     }
-                    return
-                }
-                guard let dngData else { return }
-
-                self.processingQueue.async {
-                    guard let result = self.processor.process(
-                        dngData: dngData,
-                        metadata: metadata,
-                        profile: profile,
-                        focalLength: focal,
-                        resolution: resolution,
-                        flashFired: flashOn,
-                        dateStampEnabled: dateStamp,
-                        captureDate: captureDate
-                    ) else {
+                    DispatchQueue.main.async {
+                        self.isCapturing = false
+                    }
+                    if let error {
                         DispatchQueue.main.async {
-                            self.showStatus("Не удалось проявить RAW")
+                            self.showStatus(error.localizedDescription)
                         }
                         return
                     }
+                    guard let dngData else { return }
 
-                    let itemID = UUID().uuidString
-                    let newItem = GalleryItem(
-                        id: itemID,
-                        localIdentifier: nil,
-                        image: result.previewImage,
-                        thumbnail: result.thumbnail,
-                        profileName: profile.rawValue,
-                        focalLengthMM: focal.rawValue,
-                        iso: result.iso,
-                        shutterText: result.shutterText,
-                        flashFired: flashOn,
-                        date: captureDate,
-                        hasDNG: shouldSaveDNG
-                    )
-
-                    DispatchQueue.main.async {
-                        self.galleryItems.insert(newItem, at: 0)
-                        if self.galleryItems.count > 60 {
-                            self.galleryItems = Array(self.galleryItems.prefix(60))
+                    self.processingQueue.async {
+                        guard let result = self.processor.process(
+                            dngData: dngData,
+                            metadata: metadata,
+                            profile: profile,
+                            focalLength: focal,
+                            resolution: resolution,
+                            flashFired: flashOn,
+                            softLens: useSoftLens,
+                            dateStampEnabled: dateStamp,
+                            captureDate: captureDate
+                        ) else {
+                            DispatchQueue.main.async {
+                                self.showStatus("Не удалось проявить RAW")
+                            }
+                            return
                         }
-                    }
 
-                    self.saveToPhotos(
-                        itemID: itemID,
-                        data: result.data,
-                        isHEIC: result.isHEIC,
-                        dngData: shouldSaveDNG ? dngData : nil
-                    )
+                        let itemID = UUID().uuidString
+                        let newItem = GalleryItem(
+                            id: itemID,
+                            localIdentifier: nil,
+                            image: result.previewImage,
+                            thumbnail: result.thumbnail,
+                            profileName: profile.rawValue,
+                            focalLengthMM: focal.rawValue,
+                            iso: result.iso,
+                            shutterText: result.shutterText,
+                            flashFired: flashOn,
+                            date: captureDate,
+                            hasDNG: shouldSaveDNG
+                        )
+
+                        DispatchQueue.main.async {
+                            self.galleryItems.insert(newItem, at: 0)
+                            if self.galleryItems.count > 60 {
+                                self.galleryItems = Array(self.galleryItems.prefix(60))
+                            }
+                        }
+
+                        self.saveToPhotos(
+                            itemID: itemID,
+                            data: result.data,
+                            isHEIC: result.isHEIC,
+                            dngData: shouldSaveDNG ? dngData : nil
+                        )
+                    }
                 }
-            }
+            )
 
             self.activeDelegates[uniqueID] = delegate
             self.photoOutput.capturePhoto(with: settings, delegate: delegate)
@@ -546,10 +561,24 @@ final class CameraManager: NSObject, ObservableObject {
 }
 
 private final class RawCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
+    private let onCapture: () -> Void
     private let completion: (Data?, [String: Any], Error?) -> Void
 
-    init(completion: @escaping (Data?, [String: Any], Error?) -> Void) {
+    init(
+        onCapture: @escaping () -> Void,
+        completion: @escaping (Data?, [String: Any], Error?) -> Void
+    ) {
+        self.onCapture = onCapture
         self.completion = completion
+    }
+
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings
+    ) {
+        DispatchQueue.main.async {
+            self.onCapture()
+        }
     }
 
     func photoOutput(
